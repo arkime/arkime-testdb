@@ -479,9 +479,7 @@ fn run_one(sets: &[(Arc<Collection>, roaring::RoaringBitmap)], spec: &AggRequest
         AggKind::ValueCount { field } => {
             let mut n = 0u64;
             for (col, bm) in sets {
-                col.index.for_each_value(field, |_s, vb| {
-                    n += (vb & bm).len();
-                });
+                col.index.for_each_value_count(field, bm, |_s, count| { n += count; });
             }
             Ok(AggResult::Long(n))
         }
@@ -501,9 +499,8 @@ fn run_one(sets: &[(Arc<Collection>, roaring::RoaringBitmap)], spec: &AggRequest
             let mut sum = 0.0_f64; let mut n = 0u64;
             let mut mn = f64::INFINITY; let mut mx = f64::NEG_INFINITY;
             for (col, bm) in sets {
-                col.index.for_each_value(field, |s, vb| {
-                    let count = (vb & bm).len();
-                    if count == 0 { return; }
+                // a value a row repeats counts each time, like ES
+                col.index.for_each_value_count(field, bm, |s, count| {
                     let val = scalar_to_f64(s);
                     if let Some(v) = val {
                         sum += v * count as f64;
@@ -536,12 +533,10 @@ fn run_one(sets: &[(Arc<Collection>, roaring::RoaringBitmap)], spec: &AggRequest
         AggKind::Percentiles { field, percents } => {
             // the index hands each distinct value with its rows, so the
             // values' counts are enough: memory goes with distinct values,
-            // not rows (a row with several values counts each, like ES)
+            // not rows (a row with several values counts each, repeats too, like ES)
             let mut counts: Vec<(f64, u64)> = Vec::new();
             for (col, bm) in sets {
-                col.index.for_each_value(field, |s, vb| {
-                    let count = (vb & bm).len();
-                    if count == 0 { return; }
+                col.index.for_each_value_count(field, bm, |s, count| {
                     if let Some(v) = scalar_to_f64(s) { counts.push((v, count)); }
                 });
             }

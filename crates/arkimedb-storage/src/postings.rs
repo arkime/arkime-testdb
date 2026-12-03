@@ -18,6 +18,11 @@ pub struct PostingsIndex {
     /// Per-field values list (kept only for keyword-ish fields to support wildcard/regex/terms).
     /// Map: field -> (scalar -> bitmap). Keyword/IP/timestamp/int stored here.
     pub(crate) per_field: RwLock<AHashMap<String, Vec<Scalar>>>,
+    /// key bytes -> row id -> how many more times than once the row holds
+    /// the value (`[4.41, 4.41]`). The bitmaps only say which rows hold a
+    /// value, but ES's sum/avg/value_count/percentiles count every value.
+    /// Text tokens are left out, nothing counts them.
+    pub(crate) repeats: RwLock<AHashMap<Vec<u8>, AHashMap<u32, u32>>>,
 }
 
 impl PostingsIndex {
@@ -36,6 +41,7 @@ impl PostingsIndex {
         let mut pf = self.per_field.write();
         let mut map = self.map.write();
         let pf_entry = pf.entry(field.to_string()).or_default();
+        let mut extra: AHashMap<Vec<u8>, u32> = AHashMap::new();
         for s in values {
             let k = codec::encode_key(field, s);
             // Only track the scalar in per_field the *first* time we see
@@ -46,7 +52,13 @@ impl PostingsIndex {
             let first_time = !map.contains_key(&k);
             let entry = map.entry(k).or_default();
             if first_time { pf_entry.push(s.clone()); }
-            entry.insert(row_id);
+            if !entry.insert(row_id) && ft != FieldType::Text {
+                *extra.entry(codec::encode_key(field, s)).or_default() += 1;
+            }
+        }
+        if !extra.is_empty() {
+            let mut rep = self.repeats.write();
+            for (k, n) in extra { *rep.entry(k).or_default().entry(row_id).or_default() += n; }
         }
     }
 
@@ -80,6 +92,30 @@ impl PostingsIndex {
         }
     }
 
+    /// Like `for_each_value`, but also hands how many times the rows of
+    /// `rows` hold the value, counting a value a row repeats each time (ES
+    /// doc values keep the repeats for sum, avg, value_count, percentiles).
+    pub fn for_each_value_count<F: FnMut(&Scalar, u64)>(&self, field: &str, rows: &RoaringBitmap, mut f: F) {
+        let pf = self.per_field.read();
+        let Some(values) = pf.get(field) else { return; };
+        let map = self.map.read();
+        let rep = self.repeats.read();
+        for s in values {
+            let k = codec::encode_key(field, s);
+            let Some(bm) = map.get(&k) else { continue; };
+            let mut n = bm.intersection_len(rows);
+            if n == 0 { continue; }
+            if let Some(r) = rep.get(&k) {
+                if (r.len() as u64) < n {
+                    n += r.iter().filter(|(row, _)| rows.contains(**row)).map(|(_, c)| *c as u64).sum::<u64>();
+                } else {
+                    n += (bm & rows).iter().filter_map(|row| r.get(&row)).map(|c| *c as u64).sum::<u64>();
+                }
+            }
+            f(s, n);
+        }
+    }
+
     pub fn all_fields(&self) -> Vec<(String, FieldType)> {
         self.fields.read().iter().map(|(k, v)| (k.clone(), *v)).collect()
     }
@@ -90,5 +126,38 @@ impl PostingsIndex {
         for bm in map.values_mut() { bm.remove(row_id); }
         let mut ex = self.exists.write();
         for bm in ex.values_mut() { bm.remove(row_id); }
+        let mut rep = self.repeats.write();
+        rep.retain(|_, r| { r.remove(&row_id); !r.is_empty() });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counts(ix: &PostingsIndex, rows: &[u32]) -> Vec<(f64, u64)> {
+        let bm: RoaringBitmap = rows.iter().copied().collect();
+        let mut out = Vec::new();
+        ix.for_each_value_count("x", &bm, |s, n| if let Scalar::F64(v) = s { out.push((*v, n)) });
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn a_value_a_row_repeats_counts_each_time() {
+        let ix = PostingsIndex::new();
+        let f = |v: &[f64]| v.iter().map(|x| Scalar::F64(*x)).collect::<Vec<_>>();
+        ix.insert("x", FieldType::F64, &f(&[1.0, 1.0, 4.0]), 1);
+        ix.insert("x", FieldType::F64, &f(&[1.0]), 2);
+        ix.insert("x", FieldType::F64, &f(&[4.0, 4.0, 4.0]), 3);
+        assert_eq!(counts(&ix, &[1, 2, 3]), vec![(1.0, 3), (4.0, 4)]);
+        assert_eq!(counts(&ix, &[2, 3]), vec![(1.0, 1), (4.0, 3)]);
+        assert_eq!(counts(&ix, &[2]), vec![(1.0, 1)]);
+        // a reindexed row drops its old repeats
+        ix.remove_row(1);
+        ix.insert("x", FieldType::F64, &f(&[1.0]), 1);
+        assert_eq!(counts(&ix, &[1, 2, 3]), vec![(1.0, 2), (4.0, 3)]);
+        ix.remove_row(3);
+        assert!(ix.repeats.read().is_empty());
     }
 }
