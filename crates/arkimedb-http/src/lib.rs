@@ -735,6 +735,63 @@ fn ensure_with_templates(s: &Arc<AppState>, idx_name: &str) {
     apply_matching_templates(s, idx_name, &col);
 }
 
+/// Every stored template that parses, with its `index_patterns`, highest `order` first.
+fn stored_templates(s: &Arc<AppState>) -> Vec<(Vec<String>, J)> {
+    let mut all: Vec<(i64, Vec<String>, J)> = Vec::new();
+    for (_name, body) in s.engine.catalog.list_templates().unwrap_or_default() {
+        let parsed: J = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => continue };
+        let patterns: Vec<String> = parsed.get("index_patterns").and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .or_else(|| parsed.get("index_patterns").and_then(|v| v.as_str()).map(|s| vec![s.to_string()]))
+            .unwrap_or_default();
+        let order = parsed.get("order").and_then(|v| v.as_i64()).unwrap_or(0);
+        all.push((order, patterns, parsed));
+    }
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    all.into_iter().map(|(_, patterns, parsed)| (patterns, parsed)).collect()
+}
+
+/// The templates whose `index_patterns` match `idx_name`, in the order given.
+fn matching_templates<'a>(templates: &'a [(Vec<String>, J)], idx_name: &str) -> Vec<&'a J> {
+    templates.iter()
+        .filter(|(patterns, _)| patterns.iter().any(|p| arkimedb_core::schema_glob_match(p, idx_name)))
+        .map(|(_, parsed)| parsed)
+        .collect()
+}
+
+/// The index settings a list of templates gives an index, flat and the way ES reports
+/// index settings: every key under `index.` and every value a string. Where templates
+/// set the same key the first one in the list wins.
+fn template_index_settings(templates: &[&J]) -> serde_json::Map<String, J> {
+    fn flatten(prefix: &str, v: &J, out: &mut serde_json::Map<String, J>) {
+        match v {
+            J::Object(obj) => {
+                for (k, vv) in obj {
+                    let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                    flatten(&key, vv, out);
+                }
+            }
+            J::Null => {}
+            _ if prefix.is_empty() => {}
+            _ => {
+                let key = if prefix.starts_with("index.") { prefix.to_string() } else { format!("index.{prefix}") };
+                let value = match v {
+                    J::String(_) | J::Array(_) => v.clone(),
+                    other => J::String(other.to_string()),
+                };
+                out.entry(key).or_insert(value);
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for parsed in templates {
+        // ES `_index_template` puts settings under {template:{settings:...}}, legacy under {settings:...}.
+        let body = parsed.get("template").unwrap_or(parsed);
+        if let Some(settings) = body.get("settings") { flatten("", settings, &mut out); }
+    }
+    out
+}
+
 /// On a brand-new (or schema-empty) collection, find every stored template
 /// whose `index_patterns` matches `idx_name` and merge its mappings into the
 /// collection's schema. Idempotent when the schema already has fields.
@@ -744,29 +801,12 @@ fn apply_matching_templates(s: &Arc<AppState>, idx_name: &str, col: &Arc<arkimed
         !r.fields.is_empty() || !r.dynamic_templates.is_empty() || !r.copy_to.is_empty()
     };
     if already_initialized { return; }
-    let templates = match s.engine.catalog.list_templates() {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    // Parse, filter by index_patterns, then sort by `order` DESCENDING so
-    // higher-priority templates win for both static properties (first-wins via
-    // `or_insert` in extract_props_recursive) and dynamic_templates (earlier in
-    // the list = matched first by `match_dynamic_template`).
-    let mut matched: Vec<(i64, J)> = Vec::new();
-    for (_name, body) in templates {
-        let parsed: J = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => continue };
-        let patterns: Vec<String> = parsed.get("index_patterns").and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-            .or_else(|| parsed.get("index_patterns").and_then(|v| v.as_str()).map(|s| vec![s.to_string()]))
-            .unwrap_or_default();
-        if !patterns.iter().any(|p| arkimedb_core::schema_glob_match(p, idx_name)) { continue; }
-        let order = parsed.get("order").and_then(|v| v.as_i64()).unwrap_or(0);
-        matched.push((order, parsed));
-    }
-    matched.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_order, parsed) in matched {
+    // Highest `order` first, so higher-priority templates win for both static
+    // properties (first-wins via `or_insert` in extract_props_recursive) and
+    // dynamic_templates (earlier in the list = matched first by `match_dynamic_template`).
+    for parsed in matching_templates(&stored_templates(s), idx_name) {
         // ES `_index_template` puts mappings under {template:{mappings:...}}, legacy under {mappings:...}.
-        let body_for_mapping = parsed.get("template").cloned().unwrap_or(parsed);
+        let body_for_mapping = parsed.get("template").cloned().unwrap_or_else(|| parsed.clone());
         // Pick up `settings.index.refresh_interval` if present.
         if let Some(ms) = parse_refresh_interval(&body_for_mapping) {
             col.refresh_interval_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
@@ -2687,25 +2727,30 @@ async fn get_settings(Path(idx): Path<String>, State(s): State<Arc<AppState>>) -
         s.engine.resolve(&idx).unwrap_or_default()
     };
     if cols.is_empty() { return Json(json!({})).into_response(); }
+    let templates = stored_templates(&s);
     let mut out = serde_json::Map::new();
     for c in cols {
         let ri_ms = c.refresh_interval_ms.load(std::sync::atomic::Ordering::Relaxed);
         let ri_str = if ri_ms == 0 { "-1".to_string() }
             else if ri_ms % 1000 == 0 { format!("{}s", ri_ms / 1000) }
             else { format!("{}ms", ri_ms) };
-        out.insert(c.name.clone(), json!({
-            "settings": {
-                "index": {
-                    "number_of_shards": "1",
-                    "number_of_replicas": "0",
-                    "refresh_interval": ri_str,
-                    "uuid": c.name,
-                    "provided_name": c.name,
-                    "creation_date": "0",
-                    "version": { "created": "7100010" }
-                }
-            }
-        }));
+        // An index has the settings of the templates that match it, like the total
+        // fields limit Arkime's sessions template raises. What is known about the
+        // collection itself is reported over them.
+        let mut flat = template_index_settings(&matching_templates(&templates, &c.name));
+        flat.remove("index.version");
+        for (k, v) in [
+            ("index.number_of_shards", json!("1")),
+            ("index.number_of_replicas", json!("0")),
+            ("index.refresh_interval", json!(ri_str)),
+            ("index.uuid", json!(c.name)),
+            ("index.provided_name", json!(c.name)),
+            ("index.creation_date", json!("0")),
+            ("index.version.created", json!("7100010")),
+        ] {
+            flat.insert(k.to_string(), v);
+        }
+        out.insert(c.name.clone(), json!({ "settings": nest_settings(&flat) }));
     }
     Json(J::Object(out)).into_response()
 }
@@ -3043,6 +3088,40 @@ mod tests {
         let params = json!({ "set": { "settings": { "x": 3 }, "name": "b" }, "unset": ["gone", "never"] });
         apply_script_mutation(&mut doc, UPDATE, &params).unwrap();
         assert_eq!(doc, json!({ "name": "b", "settings": { "x": 3 }, "keep": 1 }));
+    }
+
+    #[test]
+    fn template_settings_are_flat_strings_under_index() {
+        let legacy = json!({ "order": 0, "settings": {
+            "index": { "mapping": { "total_fields": { "limit": 10000 } }, "codec": "best_compression" },
+            "number_of_shards": 3,
+            "index.routing.allocation.total_shards_per_node": 2,
+            "analysis": { "analyzer": { "a": { "filter": ["lowercase", "stop"] } } },
+            "nothing": null
+        } });
+        let composable = json!({ "template": { "settings": { "index.codec": "default", "index": { "hidden": true } } } });
+        let none = json!({ "mappings": {} });
+        let flat = template_index_settings(&[&legacy, &composable, &none]);
+        assert_eq!(J::Object(flat), json!({
+            "index.mapping.total_fields.limit": "10000",
+            "index.codec": "best_compression",
+            "index.number_of_shards": "3",
+            "index.routing.allocation.total_shards_per_node": "2",
+            "index.analysis.analyzer.a.filter": ["lowercase", "stop"],
+            "index.hidden": "true"
+        }));
+    }
+
+    #[test]
+    fn templates_match_on_their_index_patterns() {
+        let templates = vec![
+            (vec!["tests_sessions3-*".to_string()], json!({ "n": 1 })),
+            (vec!["other*".to_string(), "tests_*".to_string()], json!({ "n": 2 })),
+            (vec![], json!({ "n": 3 })),
+        ];
+        assert_eq!(matching_templates(&templates, "tests_sessions3-19m09"), vec![&json!({ "n": 1 }), &json!({ "n": 2 })]);
+        assert_eq!(matching_templates(&templates, "tests_fields"), vec![&json!({ "n": 2 })]);
+        assert!(matching_templates(&templates, "unrelated").is_empty());
     }
 
     #[test]
