@@ -62,12 +62,27 @@ impl PostingsIndex {
         }
     }
 
+    /// ES maps a string field it hasn't seen as text with a keyword copy,
+    /// `x.keyword`; arkimedb maps it as keyword. So `x.keyword`, when it was
+    /// never indexed itself, reads keyword `x`. Unlike ES a value past the
+    /// copy's `ignore_above` (256) is still found.
+    fn resolve<'a>(&self, field: &'a str) -> &'a str {
+        if let Some(base) = field.strip_suffix(".keyword") {
+            let fields = self.fields.read();
+            if !fields.contains_key(field) && fields.get(base).is_some_and(|t| *t != FieldType::Text) {
+                return base;
+            }
+        }
+        field
+    }
+
     pub fn get(&self, field: &str, s: &Scalar) -> RoaringBitmap {
-        let k = codec::encode_key(field, s);
+        let k = codec::encode_key(self.resolve(field), s);
         self.map.read().get(&k).cloned().unwrap_or_default()
     }
 
     pub fn exists_bm(&self, field: &str) -> RoaringBitmap {
+        let field = self.resolve(field);
         self.exists.read().get(field).cloned().unwrap_or_default()
     }
 
@@ -77,12 +92,14 @@ impl PostingsIndex {
     }
 
     pub fn field_type(&self, field: &str) -> Option<FieldType> {
+        let field = self.resolve(field);
         self.fields.read().get(field).copied()
     }
 
     /// Stream (value, bitmap) pairs for a field — used by terms aggregation,
     /// wildcard/regex matching, range scans.
     pub fn for_each_value<F: FnMut(&Scalar, &RoaringBitmap)>(&self, field: &str, mut f: F) {
+        let field = self.resolve(field);
         let pf = self.per_field.read();
         let Some(values) = pf.get(field) else { return; };
         let map = self.map.read();
@@ -96,6 +113,7 @@ impl PostingsIndex {
     /// `rows` hold the value, counting a value a row repeats each time (ES
     /// doc values keep the repeats for sum, avg, value_count, percentiles).
     pub fn for_each_value_count<F: FnMut(&Scalar, u64)>(&self, field: &str, rows: &RoaringBitmap, mut f: F) {
+        let field = self.resolve(field);
         let pf = self.per_field.read();
         let Some(values) = pf.get(field) else { return; };
         let map = self.map.read();

@@ -927,4 +927,56 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+    // Arkime's history view object is mapped dynamically: ES makes it text with a
+    // .keyword copy and Arkime matches, sorts and groups on the copy
+    #[test]
+    fn keyword_copy_case_insensitive_and_escapes() {
+        let dir = std::env::temp_dir().join(format!("arkimedb-kw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = arkimedb_core::config::Config { data_dir: dir.clone(), ..Default::default() };
+        let engine = arkimedb_storage::Engine::open(config).unwrap();
+        let docs = [("a", "My View"), ("b", "my test"), ("c", "test"), ("d", "a*b\\c")];
+        let ops = docs.iter().map(|(id, name)| arkimedb_storage::BulkOp {
+            collection: None,
+            kind: arkimedb_storage::BulkKind::Index { id: Some((*id).into()), source: serde_json::json!({ "view": { "name": name } }), force_version: None },
+        }).collect();
+        engine.bulk_write(Some("t"), ops).unwrap();
+        engine.refresh(Some("t")).unwrap();
+        let cols = engine.resolve("t").unwrap();
+        let ids = |body: J| -> String {
+            let req: SearchRequest = serde_json::from_value(body).unwrap();
+            let mut ids: Vec<String> = execute(&cols, &req).unwrap().hits.hits.iter().map(|h| h._id.clone()).collect();
+            ids.sort();
+            ids.concat()
+        };
+        let q = |query: J| ids(serde_json::json!({ "query": query }));
+
+        assert_eq!(q(serde_json::json!({ "term": { "view.name.keyword": "My View" } })), "a");
+        assert_eq!(q(serde_json::json!({ "terms": { "view.name.keyword": ["test", "my test"] } })), "bc");
+        assert_eq!(q(serde_json::json!({ "exists": { "field": "view.name.keyword" } })), "abcd");
+        assert_eq!(q(serde_json::json!({ "exists": { "field": "nope.keyword" } })), "");
+        assert_eq!(q(serde_json::json!({ "wildcard": { "view.name.keyword": { "value": "*VIEW*" } } })), "");
+        assert_eq!(q(serde_json::json!({ "wildcard": { "view.name.keyword": { "value": "*VIEW*", "case_insensitive": true } } })), "a");
+        assert_eq!(q(serde_json::json!({ "wildcard": { "view.name": { "value": "MY *", "case_insensitive": true } } })), "ab");
+        assert_eq!(q(serde_json::json!({ "regexp": { "view.name": { "value": "MY.*", "case_insensitive": true } } })), "ab");
+        assert_eq!(q(serde_json::json!({ "regexp": { "view.name": { "value": "MY.*" } } })), "");
+        assert_eq!(q(serde_json::json!({ "prefix": { "view.name": { "value": "MY", "case_insensitive": true } } })), "ab");
+        // a \ makes the next character literal, so \* is only a *
+        assert_eq!(q(serde_json::json!({ "wildcard": { "view.name": { "value": "*\\**" } } })), "d");
+        assert_eq!(q(serde_json::json!({ "wildcard": { "view.name": { "value": "a\\*b\\\\c" } } })), "d");
+        assert_eq!(q(serde_json::json!({ "prefix": { "view.name": "a*" } })), "d");
+
+        let req: SearchRequest = serde_json::from_value(serde_json::json!({
+            "query": { "terms": { "view.name.keyword": ["My View", "my test", "test"] } },
+            "sort": { "view.name.keyword": { "order": "desc" } },
+            "aggs": { "names": { "terms": { "field": "view.name.keyword" } } }
+        })).unwrap();
+        let res = execute(&cols, &req).unwrap();
+        assert_eq!(res.hits.hits.iter().map(|h| h._id.clone()).collect::<Vec<_>>().concat(), "cba");
+        let mut keys: Vec<String> = res.aggregations.unwrap()["names"]["buckets"].as_array().unwrap().iter()
+            .map(|b| b["key"].as_str().unwrap().to_string()).collect();
+        keys.sort();
+        assert_eq!(keys, ["My View", "my test", "test"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

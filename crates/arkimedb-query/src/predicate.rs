@@ -19,8 +19,9 @@ pub enum Query {
     Range  { field: String, lo: Option<Scalar>, hi: Option<Scalar>, lo_inclusive: bool, hi_inclusive: bool },
     /// CIDR for IP fields (v4/v6 in canonical v6 form)
     Cidr   { field: String, net: u128, prefix: u8 },
-    Wildcard { field: String, pattern: String },
-    Regexp   { field: String, pattern: String },
+    /// `ci`: ES `case_insensitive`
+    Wildcard { field: String, pattern: String, ci: bool },
+    Regexp   { field: String, pattern: String, ci: bool },
     /// Match documents by exact `_id` (mirrors ES `ids` query). `_id` is
     /// metadata, not an indexed field, so we resolve via the id→row table.
     Ids(Vec<String>),
@@ -69,8 +70,8 @@ impl Query {
                 });
                 &out & universe
             }
-            Query::Wildcard { field, pattern } => {
-                let m = glob::Matcher::compile(pattern);
+            Query::Wildcard { field, pattern, ci } => {
+                let m = glob::Matcher::compile(pattern, *ci);
                 let mut out = RoaringBitmap::new();
                 col.index.for_each_value(field, |s, bm| {
                     if let Scalar::Str(v) = s {
@@ -79,9 +80,10 @@ impl Query {
                 });
                 &out & universe
             }
-            Query::Regexp { field, pattern } => {
+            Query::Regexp { field, pattern, ci } => {
                 use regex_automata::meta::Regex;
                 let anchored = es_anchor_regex(pattern);
+                let anchored = if *ci { format!("(?i){anchored}") } else { anchored };
                 let re = Regex::new(&anchored)
                     .map_err(|e| Error::BadRequest(format!("bad regex: {e}")))?;
                 let mut out = RoaringBitmap::new();
@@ -415,17 +417,18 @@ pub fn compile_es_query(j: &J, col: &Arc<Collection>) -> Result<Query> {
             let pat = val.as_str().map(|s| s.to_string()).or_else(|| {
                 val.as_object().and_then(|o| o.get("value")).and_then(|v| v.as_str()).map(|s| s.to_string())
             }).ok_or_else(|| Error::BadRequest("wildcard value required".into()))?;
-            Ok(Query::Wildcard { field, pattern: pat })
+            Ok(Query::Wildcard { field, pattern: pat, ci: case_insensitive(&val) })
         }
         "regexp" | "regex" => {
             let (field, val) = single_field_body(body)?;
             let pat = val.as_str().map(|s| s.to_string()).or_else(|| {
                 val.as_object().and_then(|o| o.get("value")).and_then(|v| v.as_str()).map(|s| s.to_string())
             }).ok_or_else(|| Error::BadRequest("regexp value required".into()))?;
-            Ok(Query::Regexp { field, pattern: pat })
+            Ok(Query::Regexp { field, pattern: pat, ci: case_insensitive(&val) })
         }
         "prefix" => {
             let (field, val) = single_field_body(body)?;
+            let ci = case_insensitive(&val);
             let pre = val.as_str().map(|s| s.to_string()).or_else(|| {
                 val.as_object().and_then(|o| o.get("value")).and_then(|v| v.as_str()).map(|s| s.to_string())
             }).ok_or_else(|| Error::BadRequest("prefix value required".into()))?;
@@ -435,7 +438,7 @@ pub fn compile_es_query(j: &J, col: &Arc<Collection>) -> Result<Query> {
                 esc.push(c);
             }
             esc.push('*');
-            Ok(Query::Wildcard { field, pattern: esc })
+            Ok(Query::Wildcard { field, pattern: esc, ci })
         }
         "bool" => {
             let o = body.as_object().ok_or_else(|| Error::BadRequest("bool body must be object".into()))?;
@@ -464,6 +467,11 @@ pub fn compile_es_query(j: &J, col: &Arc<Collection>) -> Result<Query> {
     }
 }
 
+/// ES wildcard, regexp and prefix take `"case_insensitive": true` in the long form
+fn case_insensitive(val: &J) -> bool {
+    val.get("case_insensitive").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
 fn single_field_body(body: &J) -> Result<(String, J)> {
     let o = body.as_object().ok_or_else(|| Error::BadRequest("expected object".into()))?;
     let (k, v) = o.iter().next().ok_or_else(|| Error::BadRequest("empty predicate".into()))?;
@@ -471,23 +479,34 @@ fn single_field_body(body: &J) -> Result<(String, J)> {
 }
 
 mod glob {
-    pub struct Matcher { parts: Vec<Part> }
+    /// ES wildcard: `*` any run, `?` one char, `\` makes the next char literal.
+    /// Case insensitive lower cases the pattern's literals and the value.
+    pub struct Matcher { parts: Vec<Part>, ci: bool }
     enum Part { Star, Any, Lit(String) }
     impl Matcher {
-        pub fn compile(pat: &str) -> Self {
+        pub fn compile(pat: &str, ci: bool) -> Self {
             let mut parts = Vec::new();
             let mut buf = String::new();
-            for ch in pat.chars() {
+            let mut chars = pat.chars();
+            while let Some(ch) = chars.next() {
                 match ch {
                     '*' => { if !buf.is_empty() { parts.push(Part::Lit(std::mem::take(&mut buf))); } parts.push(Part::Star); }
                     '?' => { if !buf.is_empty() { parts.push(Part::Lit(std::mem::take(&mut buf))); } parts.push(Part::Any); }
+                    '\\' => buf.push(chars.next().unwrap_or('\\')),
                     c   => buf.push(c),
                 }
             }
             if !buf.is_empty() { parts.push(Part::Lit(buf)); }
-            Self { parts }
+            if ci {
+                for p in parts.iter_mut() {
+                    if let Part::Lit(l) = p { *l = l.to_lowercase(); }
+                }
+            }
+            Self { parts, ci }
         }
-        pub fn is_match(&self, s: &str) -> bool { m(&self.parts, s) }
+        pub fn is_match(&self, s: &str) -> bool {
+            if self.ci { m(&self.parts, &s.to_lowercase()) } else { m(&self.parts, s) }
+        }
     }
     fn m(parts: &[Part], s: &str) -> bool {
         match parts.first() {
