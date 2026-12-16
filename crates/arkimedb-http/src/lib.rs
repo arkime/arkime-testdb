@@ -1133,6 +1133,21 @@ fn apply_script_mutation(src: &mut J, script_src: &str, params: &J) -> Result<()
             return Ok(());
         }
     }
+    // addDetectionToSession, a hunt or periodic query raised a detection for the session
+    if ps.contains("ctx._source.detection.add(params.entry)") {
+        if let Some(entry) = params.get("entry").cloned() {
+            let mut cur: Vec<J> = match obj.get("detection") {
+                Some(J::Array(a)) => a.clone(),
+                Some(J::Null) | None => Vec::new(),
+                Some(one) => vec![one.clone()],
+            };
+            cur.push(entry);
+            let len = cur.len();
+            obj.insert("detection".into(), J::Array(cur));
+            obj.insert("detectionCnt".into(), J::Number(serde_json::Number::from(len)));
+            return Ok(());
+        }
+    }
     Err(Error::BadRequest(format!("unsupported painless script: {}", ps.chars().take(80).collect::<String>())))
 }
 
@@ -3122,6 +3137,25 @@ mod tests {
         assert_eq!(matching_templates(&templates, "tests_sessions3-19m09"), vec![&json!({ "n": 1 }), &json!({ "n": 2 })]);
         assert_eq!(matching_templates(&templates, "tests_fields"), vec![&json!({ "n": 2 })]);
         assert!(matching_templates(&templates, "unrelated").is_empty());
+    }
+
+    const ADD_DETECTION: &str = "if (ctx._source.detection == null) { ctx._source.detection = []; } else if (!(ctx._source.detection instanceof List)) { ctx._source.detection = [ ctx._source.detection ]; } ctx._source.detection.add(params.entry); ctx._source.detectionCnt = ctx._source.detection.size();";
+
+    #[test]
+    fn add_detection_appends_and_counts() {
+        let entry = json!({ "rule": "hunt.h1", "id": "26w50-a", "severity": 2 });
+        let mut none = json!({ "node": "n" });
+        apply_script_mutation(&mut none, ADD_DETECTION, &json!({ "entry": entry })).unwrap();
+        assert_eq!(none, json!({ "node": "n", "detection": [entry], "detectionCnt": 1 }));
+
+        let capture = json!({ "rule": "et.1", "id": "26w50-b", "severity": 1 });
+        let mut one = json!({ "detection": capture, "detectionCnt": 1 });
+        apply_script_mutation(&mut one, ADD_DETECTION, &json!({ "entry": entry })).unwrap();
+        assert_eq!(one, json!({ "detection": [capture, entry], "detectionCnt": 2 }));
+
+        apply_script_mutation(&mut one, ADD_DETECTION, &json!({ "entry": entry })).unwrap();
+        assert_eq!(one["detectionCnt"], json!(3));
+        assert!(apply_script_mutation(&mut one, ADD_DETECTION, &json!({})).is_err());
     }
 
     #[test]
