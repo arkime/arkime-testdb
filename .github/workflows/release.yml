@@ -35,9 +35,6 @@ jobs:
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: arkimedb-linux-arm64
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            asset: arkimedb-macos-arm64
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
 
@@ -109,19 +106,6 @@ jobs:
             ./arkimedb serve --data-dir ./data --port 9200
             ```
 
-            ### macOS (Apple Silicon)
-
-            macOS quarantines downloaded binaries. Strip the quarantine
-            attribute before first run, otherwise Gatekeeper will refuse
-            to launch it:
-
-            ```sh
-            curl -L -o arkimedb https://github.com/arkime/arkime-testdb/releases/download/${{ needs.version.outputs.tag }}/arkimedb-macos-arm64
-            xattr -d com.apple.quarantine arkimedb
-            chmod +x arkimedb
-            ./arkimedb serve --data-dir ./data --port 9200
-            ```
-
             Then point Arkime at `http://localhost:9200` as you would Elasticsearch.
 
             See the [README](https://github.com/arkime/arkime-testdb#readme) for flags and details.
@@ -130,5 +114,3 @@ jobs:
             dist/arkimedb-linux-amd64.sha256
             dist/arkimedb-linux-arm64
             dist/arkimedb-linux-arm64.sha256
-            dist/arkimedb-macos-arm64
-            dist/arkimedb-macos-arm64.sha256
