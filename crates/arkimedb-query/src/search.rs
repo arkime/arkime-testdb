@@ -182,9 +182,20 @@ pub struct Hit {
 #[derive(Debug, Serialize)]
 pub struct SearchResponse {
     pub took: u64,
+    pub timed_out: bool,
+    pub _shards: Shards,
     pub hits: Hits,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregations: Option<serde_json::Map<String, J>>,
+}
+
+/// Each index searched is one shard.
+#[derive(Debug, Serialize)]
+pub struct Shards {
+    pub total: usize,
+    pub successful: usize,
+    pub skipped: usize,
+    pub failed: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -351,7 +362,7 @@ fn scan_sort_values(col: &Arc<Collection>, field: &str)
 }
 
 fn hydrate_and_respond(
-    _cols: &[Arc<Collection>],
+    cols: &[Arc<Collection>],
     req: &SearchRequest,
     t0: std::time::Instant,
     slice_hits: Vec<(Arc<Collection>, u32)>,
@@ -487,6 +498,8 @@ fn hydrate_and_respond(
 
     Ok(SearchResponse {
         took: t0.elapsed().as_millis() as u64,
+        timed_out: false,
+        _shards: Shards { total: cols.len(), successful: cols.len(), skipped: 0, failed: 0 },
         hits: Hits {
             total: TotalHits { value: total, relation: "eq" },
             max_score: None,
@@ -927,6 +940,28 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // The viewer's query log shows them
+    #[test]
+    fn a_search_says_how_many_shards_it_used() {
+        let dir = std::env::temp_dir().join(format!("arkimedb-shards-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = arkimedb_core::config::Config { data_dir: dir.clone(), ..Default::default() };
+        let engine = arkimedb_storage::Engine::open(config).unwrap();
+        index(&engine, "a", 1);
+        engine.refresh(Some("t")).unwrap();
+        let cols = engine.resolve("t").unwrap();
+        for body in [serde_json::json!({}), serde_json::json!({ "sort": [{ "ts": "desc" }] }), serde_json::json!({ "size": 0 })] {
+            for (cols, n) in [(&cols[..], 1), (&[][..], 0)] {
+                let req: SearchRequest = serde_json::from_value(body.clone()).unwrap();
+                let resp = serde_json::to_value(execute(cols, &req).unwrap()).unwrap();
+                assert_eq!(resp["_shards"], serde_json::json!({ "total": n, "successful": n, "skipped": 0, "failed": 0 }));
+                assert_eq!(resp["timed_out"], false);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // Arkime's history view object is mapped dynamically: ES makes it text with a
     // .keyword copy and Arkime matches, sorts and groups on the copy
     #[test]
