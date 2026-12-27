@@ -941,6 +941,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // A live hunt went missing from the count of a user's hunts while it changed from queued to running
+    #[test]
+    fn a_doc_being_updated_is_never_missing() {
+        let dir = std::env::temp_dir().join(format!("arkimedb-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = arkimedb_core::config::Config { data_dir: dir.clone(), ..Default::default() };
+        let engine = arkimedb_storage::Engine::open(config).unwrap();
+        let write = |status: &str| {
+            let ops = (0..5).map(|id| arkimedb_storage::BulkOp {
+                collection: None,
+                kind: arkimedb_storage::BulkKind::Index { id: Some(id.to_string()), source: serde_json::json!({ "live": true, "status": status }), force_version: None },
+            }).collect();
+            engine.bulk_write(Some("t"), ops).unwrap();
+            engine.refresh(Some("t")).unwrap();
+        };
+        write("queued");
+        let cols = engine.resolve("t").unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let req: SearchRequest = serde_json::from_value(serde_json::json!({ "query": { "bool": { "filter": [
+            { "term": { "live": true } }, { "terms": { "status": ["queued", "paused", "running", "waiting"] } }] } } })).unwrap();
+        std::thread::scope(|s| {
+            let searches: Vec<_> = (0..3).map(|_| s.spawn(|| {
+                let mut short = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    if execute(&cols, &req).unwrap().hits.total.value != 5 { short += 1; }
+                }
+                short
+            })).collect();
+            for _ in 0..100 { for status in ["running", "waiting", "queued"] { write(status); } }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(searches.into_iter().map(|t| t.join().unwrap()).sum::<u32>(), 0);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // The viewer's query log shows them
     #[test]
     fn a_search_says_how_many_shards_it_used() {

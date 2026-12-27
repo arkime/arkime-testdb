@@ -1,7 +1,7 @@
 //! In-memory + persisted posting lists (roaring bitmaps per (field, value) key).
 
 use ahash::AHashMap;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use roaring::RoaringBitmap;
 
 use arkimedb_core::{Scalar, FieldType};
@@ -23,6 +23,11 @@ pub struct PostingsIndex {
     /// value, but ES's sum/avg/value_count/percentiles count every value.
     /// Text tokens are left out, nothing counts them.
     pub(crate) repeats: RwLock<AHashMap<Vec<u8>, AHashMap<u32, u32>>>,
+    /// A query reads the index many times, once for each of its values. It
+    /// holds this so an updated row can't go from a value it hasn't read yet
+    /// to one it already has, and match neither. Only `replace_row` writes it.
+    /// LOCK ORDER: before every other lock here.
+    replacing: RwLock<()>,
 }
 
 impl PostingsIndex {
@@ -138,14 +143,36 @@ impl PostingsIndex {
         self.fields.read().iter().map(|(k, v)| (k.clone(), *v)).collect()
     }
 
+    /// No row is replaced while the guard is held. Don't take it inside a
+    /// `for_each_value` closure, or twice.
+    pub fn hold_rows(&self) -> RwLockReadGuard<'_, ()> { self.replacing.read() }
+
     /// Remove `row_id` from all posting lists / exists bitmaps.
-    pub fn remove_row(&self, row_id: u32) {
+    pub fn remove_row(&self, row_id: u32) { self.replace_row(row_id, Self::new()); }
+
+    /// Swap what `row_id` has for what it has in `new`, an index of only that
+    /// row. A reader sees the row before or after, never without its values.
+    pub fn replace_row(&self, row_id: u32, new: Self) {
+        let _replacing = self.replacing.write();
+        self.fields.write().extend(new.fields.into_inner());
+        let mut pf = self.per_field.write();
         let mut map = self.map.write();
-        for bm in map.values_mut() { bm.remove(row_id); }
         let mut ex = self.exists.write();
-        for bm in ex.values_mut() { bm.remove(row_id); }
         let mut rep = self.repeats.write();
+
+        for bm in map.values_mut() { bm.remove(row_id); }
+        for bm in ex.values_mut() { bm.remove(row_id); }
         rep.retain(|_, r| { r.remove(&row_id); !r.is_empty() });
+
+        for (field, values) in new.per_field.into_inner() {
+            let known = pf.entry(field.clone()).or_default();
+            for s in values {
+                // a value is only listed once, see insert
+                map.entry(codec::encode_key(&field, &s)).or_insert_with(|| { known.push(s); RoaringBitmap::new() }).insert(row_id);
+            }
+        }
+        for field in new.exists.into_inner().into_keys() { ex.entry(field).or_default().insert(row_id); }
+        for (k, r) in new.repeats.into_inner() { rep.entry(k).or_default().extend(r); }
     }
 }
 
@@ -177,5 +204,25 @@ mod tests {
         assert_eq!(counts(&ix, &[1, 2, 3]), vec![(1.0, 2), (4.0, 3)]);
         ix.remove_row(3);
         assert!(ix.repeats.read().is_empty());
+    }
+
+    #[test]
+    fn a_replaced_row_has_only_its_new_values() {
+        let row = |fields: &[(&str, &[f64])]| {
+            let ix = PostingsIndex::new();
+            for (field, v) in fields { ix.insert(field, FieldType::F64, &v.iter().map(|x| Scalar::F64(*x)).collect::<Vec<_>>(), 1); }
+            ix
+        };
+        let ix = row(&[("x", &[1.0, 2.0]), ("gone", &[7.0])]);
+        ix.insert("x", FieldType::F64, &[Scalar::F64(2.0)], 2);
+        ix.replace_row(1, row(&[("x", &[2.0, 3.0, 3.0]), ("new", &[9.0])]));
+        assert_eq!(counts(&ix, &[1]), vec![(2.0, 1), (3.0, 2)]);
+        assert_eq!(counts(&ix, &[2]), vec![(2.0, 1)]);
+        assert!(ix.exists_bm("gone").is_empty());
+        assert!(ix.exists_bm("new").contains(1));
+        assert_eq!(ix.field_type("new"), Some(FieldType::F64));
+        // 1.0 is still listed once if it comes back
+        ix.replace_row(1, row(&[("x", &[1.0])]));
+        assert_eq!(counts(&ix, &[1, 2]), vec![(1.0, 1), (2.0, 1)]);
     }
 }

@@ -69,10 +69,9 @@ pub struct Collection {
     pub schema: RwLock<CollectionSchema>,
     /// Tombstoned row ids (not yet GC'd). Also stored in `TOMBSTONES`.
     pub tombstones: RwLock<RoaringBitmap>,
-    /// Guards the non-atomic (remove_row + index_one) reindex sequence on
-    /// updates. Held exclusively during post-commit reindex; searches take
-    /// a read guard so they never observe a row temporarily missing from
-    /// postings mid-reindex.
+    /// Held by a write from its commit until its rows are indexed, one write
+    /// at a time. Searches don't take it, they would wait for a whole bulk;
+    /// `PostingsIndex::hold_rows` keeps a changed row from going missing.
     pub reindex_lock: RwLock<()>,
     /// Lazily-built cache: field name -> (row_id -> Scalar value) used for
     /// sort-without-hydration. Built on first sort of a field; cleared on
@@ -315,6 +314,13 @@ fn index_one(
     for (field, val) in map {
         index_value(index, schema, row_id, field, val);
     }
+}
+
+/// Index a changed row again, in one step to a search.
+fn reindex_one(col: &Collection, row_id: u32, json: &serde_json::Value) {
+    let new = PostingsIndex::new();
+    index_one(&new, &mut col.schema.write(), row_id, json);
+    col.index.replace_row(row_id, new);
 }
 
 fn resolve_field_type(
@@ -1246,9 +1252,11 @@ fn bulk_write_one_db(
                             // Apply any previously-deferred items before this one
                             // so the postings reflect insertion order.
                             drain_pending_reindex(col, fc);
-                            if !tr.fresh { col.index.remove_row(tr.row_id); }
-                            let mut schema = col.schema.write();
-                            index_one(&col.index, &mut schema, tr.row_id, src);
+                            if tr.fresh {
+                                index_one(&col.index, &mut col.schema.write(), tr.row_id, src);
+                            } else {
+                                reindex_one(col, tr.row_id, src);
+                            }
                         }
                         let is_create = matches!(it.kind, BulkKind::Create{..});
                         out.push((it.orig, BulkOutcome::ok(cname, BulkResult {
@@ -1265,12 +1273,11 @@ fn bulk_write_one_db(
                             entry.need_remove_row = true;
                         } else {
                             drain_pending_reindex(col, fc);
-                            col.index.remove_row(tr.row_id);
-                            if let Ok(Some((_, _, bytes))) = col.get_by_id(&tr.id) {
-                                if let Ok(src) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                                    let mut schema = col.schema.write();
-                                    index_one(&col.index, &mut schema, tr.row_id, &src);
-                                }
+                            let src = col.get_by_id(&tr.id).ok().flatten()
+                                .and_then(|(_, _, bytes)| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                            match src {
+                                Some(src) => reindex_one(col, tr.row_id, &src),
+                                None => col.index.remove_row(tr.row_id),
                             }
                         }
                         out.push((it.orig, BulkOutcome::ok(cname, BulkResult { id: tr.id, version: tr.version, action: "update", created: false })));
@@ -1305,8 +1312,7 @@ fn should_defer_reindex(col: &Arc<Collection>) -> bool {
 /// deferral window expires or the pending buffer fills.
 ///
 /// Caller must hold `col.reindex_lock` in exclusive mode while this
-/// runs so search readers don't observe a row temporarily missing
-/// from postings.
+/// runs.
 pub(crate) fn drain_pending_reindex(col: &Arc<Collection>, fc: &Arc<FieldCatalog>) {
     let mut pend = col.pending_reindex.lock();
     if pend.is_empty() { return; }
@@ -1324,11 +1330,13 @@ pub(crate) fn drain_pending_reindex(col: &Arc<Collection>, fc: &Arc<FieldCatalog
             },
             Err(_) => continue,
         };
-        if entry.need_remove_row { col.index.remove_row(row_id); }
-        let mut schema = col.schema.write();
         fc.merge_from_record(&col.name, &source);
-        if let Some(cs) = fc.get(&col.name) { *schema = cs; }
-        index_one(&col.index, &mut schema, row_id, &source);
+        if let Some(cs) = fc.get(&col.name) { *col.schema.write() = cs; }
+        if entry.need_remove_row {
+            reindex_one(col, row_id, &source);
+        } else {
+            index_one(&col.index, &mut col.schema.write(), row_id, &source);
+        }
     }
     *col.last_refresh.lock() = std::time::Instant::now();
     col.clear_sort_cache();

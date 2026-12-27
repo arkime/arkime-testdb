@@ -37,6 +37,7 @@ pub enum Query {
 impl Query {
     pub fn eval(&self, col: &Arc<Collection>) -> Result<RoaringBitmap> {
         let all = col.all_live_rows()?;
+        let _rows = col.index.hold_rows();
         self.eval_in(col, &all)
     }
 
