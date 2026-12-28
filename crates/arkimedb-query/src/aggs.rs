@@ -21,6 +21,8 @@ pub enum AggKind {
     Min   { field: String },
     Max   { field: String },
     Avg   { field: String },
+    // count, min, max, avg and sum in one
+    Stats { field: String },
     // exact, interpolated between the two nearest values like ES's t-digest
     // does on small sets; percents are 0-100
     Percentiles { field: String, percents: Vec<f64> },
@@ -28,7 +30,7 @@ pub enum AggKind {
     // ordered on first so buckets with no values for a metric rank last
     HasValue { field: String },
     // order: (key, ascending) pairs compared in turn, where a key is "_count",
-    // "_key", or a metric sub-agg name; empty = ES default (_count desc).
+    // "_key", or a metric sub-agg name (split_order_key); empty = ES default (_count desc).
     // include/exclude: ES's array form, the exact terms to keep or drop
     Terms { field: String, size: usize, min_doc_count: u64, order: Vec<(String, bool)>,
             include: Option<AHashSet<String>>, exclude: Option<AHashSet<String>> },
@@ -58,10 +60,31 @@ pub enum AggResult {
     Cardinality(u64),
     // (percent, value) in the requested order; None when the field has no values
     Percentiles(Vec<(f64, Option<f64>)>),
+    Stats(Stats),
     Buckets(Vec<Bucket>),
     TermsBuckets { buckets: Vec<Bucket>, sum_other_doc_count: u64 },
     SingleBucket { doc_count: u64, subs: AHashMap<String, AggResult> },
     Multi(AHashMap<String, AggResult>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Stats { pub count: u64, pub sum: f64, min: f64, max: f64 }
+
+impl Default for Stats {
+    fn default() -> Self { Stats { count: 0, sum: 0.0, min: f64::INFINITY, max: f64::NEG_INFINITY } }
+}
+
+impl Stats {
+    fn add(&mut self, v: f64, count: u64) {
+        self.sum += v * count as f64;
+        self.count += count;
+        if v < self.min { self.min = v; }
+        if v > self.max { self.max = v; }
+    }
+    // None, ES's null, with no values
+    fn min(&self) -> Option<f64> { (self.count > 0).then_some(self.min) }
+    fn max(&self) -> Option<f64> { (self.count > 0).then_some(self.max) }
+    fn avg(&self) -> Option<f64> { (self.count > 0).then(|| self.sum / self.count as f64) }
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +121,7 @@ impl AggResult {
                 for (p, v) in ps { values.insert(percent_key(p), serde_json::json!(v)); }
                 serde_json::json!({ "values": values })
             }
+            AggResult::Stats(s) => serde_json::json!({ "count": s.count, "min": s.min(), "max": s.max(), "avg": s.avg(), "sum": s.sum }),
             AggResult::Multi(m) => {
                 let mut out = serde_json::Map::new();
                 for (k, v) in m { out.insert(k, v.into_json()); }
@@ -168,6 +192,7 @@ fn compile_one(name: &str, spec: &J) -> Result<AggRequest> {
             },
             "max" => AggKind::Max { field: field_of(v)? },
             "avg" => AggKind::Avg { field: field_of(v)? },
+            "stats" => AggKind::Stats { field: field_of(v)? },
             "percentiles" => {
                 // ES's default percents when none are given
                 let percents = match v.get("percents") {
@@ -288,17 +313,22 @@ fn order_index(n: usize, cols: &[(OrderCol, bool)], count: impl Fn(usize) -> u64
 fn percent_key(p: f64) -> String {
     if p.fract() == 0.0 { format!("{p:.1}") } else { format!("{p}") }
 }
-/// An order key naming a sub-agg: "name", or "name[95.0]" for one value of
-/// a multi-value metric (a percentile). Returns (name, the bracketed key).
-fn split_order_key(key: &str) -> (&str, Option<&str>) {
-    match (key.find('['), key.ends_with(']')) {
-        (Some(i), true) => (&key[..i], Some(&key[i + 1..key.len() - 1])),
+/// An order key naming a sub-agg: "name", or "name[95.0]" or "name.sum" for
+/// one value of a multi-value metric (a percentile, one of stats). Returns
+/// (name, that value's key). A name can have dots of its own, so `is_sub`
+/// says whether the whole key is one.
+fn split_order_key(key: &str, is_sub: impl Fn(&str) -> bool) -> (&str, Option<&str>) {
+    if let (Some(i), true) = (key.find('['), key.ends_with(']')) {
+        return (&key[..i], Some(&key[i + 1..key.len() - 1]));
+    }
+    match key.rsplit_once('.') {
+        Some((name, value)) if !is_sub(key) => (name, Some(value)),
         _ => (key, None),
     }
 }
 /// A metric result's value to order buckets by; a percentiles result gives
-/// the percent the order key names (its first when it names none). None when
-/// the result isn't a metric.
+/// the percent the order key names (its first when it names none), a stats
+/// result the value it names. None when the result isn't a metric.
 fn metric_order_value(res: &AggResult, which: Option<&str>) -> Option<f64> {
     match res {
         AggResult::Metric(v) => Some(v.unwrap_or(f64::NEG_INFINITY)),
@@ -308,6 +338,14 @@ fn metric_order_value(res: &AggResult, which: Option<&str>) -> Option<f64> {
             let hit = match want { Some(w) => ps.iter().find(|(p, _)| *p == w), None => ps.first() };
             hit.map(|(_, v)| v.unwrap_or(f64::NEG_INFINITY))
         }
+        AggResult::Stats(s) => match which? {
+            "count" => Some(s.count as f64),
+            "sum" => Some(s.sum),
+            "min" => Some(s.min().unwrap_or(f64::NEG_INFINITY)),
+            "max" => Some(s.max().unwrap_or(f64::NEG_INFINITY)),
+            "avg" => Some(s.avg().unwrap_or(f64::NEG_INFINITY)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -323,7 +361,7 @@ fn order_histogram_buckets(mut buckets: Vec<Bucket>, min_doc_count: u64, order: 
             "_count" => OrderCol::Count,
             "_key" => OrderCol::Key,
             _ => {
-                let (sub_name, which) = split_order_key(order_key);
+                let (sub_name, which) = split_order_key(order_key, |name| buckets.iter().any(|b| b.subs.contains_key(name)));
                 let mut vals = Vec::with_capacity(buckets.len());
                 for b in &buckets {
                     vals.push(match b.subs.get(sub_name) {
@@ -436,7 +474,7 @@ fn terms_result(sets: &[(Arc<Collection>, roaring::RoaringBitmap)], spec: &AggRe
                 "_count" => OrderCol::Count,
                 "_key" => OrderCol::Key,
                 _ => {
-                    let (sub_name, which) = split_order_key(order_key);
+                    let (sub_name, which) = split_order_key(order_key, |name| spec.subs.iter().any(|s| s.name == name));
                     let Some(sub) = spec.subs.iter().find(|s| s.name == sub_name) else {
                         return Err(Error::BadRequest(format!("terms order references unknown agg: {sub_name}")));
                     };
@@ -495,28 +533,21 @@ fn run_one(sets: &[(Arc<Collection>, roaring::RoaringBitmap)], spec: &AggRequest
             }
             Ok(AggResult::Cardinality(seen.len() as u64))
         }
-        AggKind::Sum { field } | AggKind::Min { field } | AggKind::Max { field } | AggKind::Avg { field } => {
-            let mut sum = 0.0_f64; let mut n = 0u64;
-            let mut mn = f64::INFINITY; let mut mx = f64::NEG_INFINITY;
+        AggKind::Sum { field } | AggKind::Min { field } | AggKind::Max { field } | AggKind::Avg { field } | AggKind::Stats { field } => {
+            let mut stats = Stats::default();
             for (col, bm) in sets {
                 // a value a row repeats counts each time, like ES
                 col.index.for_each_value_count(field, bm, |s, count| {
-                    let val = scalar_to_f64(s);
-                    if let Some(v) = val {
-                        sum += v * count as f64;
-                        n   += count;
-                        if v < mn { mn = v; }
-                        if v > mx { mx = v; }
-                    }
+                    if let Some(v) = scalar_to_f64(s) { stats.add(v, count); }
                 });
             }
-            Ok(AggResult::Metric(match spec.kind {
-                AggKind::Sum{..} => Some(sum),
-                AggKind::Min{..} => if n == 0 { None } else { Some(mn) },
-                AggKind::Max{..} => if n == 0 { None } else { Some(mx) },
-                AggKind::Avg{..} => if n == 0 { None } else { Some(sum / n as f64) },
-                _ => unreachable!(),
-            }))
+            Ok(match spec.kind {
+                AggKind::Sum{..} => AggResult::Metric(Some(stats.sum)),
+                AggKind::Min{..} => AggResult::Metric(stats.min()),
+                AggKind::Max{..} => AggResult::Metric(stats.max()),
+                AggKind::Avg{..} => AggResult::Metric(stats.avg()),
+                _ => AggResult::Stats(stats),
+            })
         }
         AggKind::HasValue { field } => {
             // ES's max of the script's 1 or 0 per row, null with no rows
@@ -876,7 +907,7 @@ fn histogram_key(v: f64, interval: f64, offset: f64) -> i64 {
 }
 
 /// Fast path for `histogram` with only metric sub-aggs (sum/min/max/avg/
-/// value_count). Builds row->Scalar maps per field using the collection
+/// value_count/stats). Builds row->Scalar maps per field using the collection
 /// sort_cache (which is invalidated on writes), then does a single pass
 /// over the matching rows. Turns a quadratic (buckets x metrics x unique
 /// values) scan into a linear one.
@@ -893,7 +924,7 @@ fn try_histogram_metric_fast(
     if !(interval > 0.0) { return Ok(None); }
     // All subs must be simple metric without their own sub-aggs.
     #[derive(Clone, Copy)]
-    enum MetricKind { Sum, Min, Max, Avg, Count }
+    enum MetricKind { Sum, Min, Max, Avg, Count, Stats }
     let mut sub_plans: Vec<(String, MetricKind, String)> = Vec::with_capacity(subs.len());
     for s in subs {
         if !s.subs.is_empty() { return Ok(None); }
@@ -903,6 +934,7 @@ fn try_histogram_metric_fast(
             AggKind::Max { field }        => (MetricKind::Max,   field.clone()),
             AggKind::Avg { field }        => (MetricKind::Avg,   field.clone()),
             AggKind::ValueCount { field } => (MetricKind::Count, field.clone()),
+            AggKind::Stats { field }      => (MetricKind::Stats, field.clone()),
             _ => return Ok(None),
         };
         sub_plans.push((s.name.clone(), k, f));
@@ -913,8 +945,8 @@ fn try_histogram_metric_fast(
 
     // Per-bucket accumulators.
     let mut doc_count: AHashMap<i64, u64> = AHashMap::new();
-    // (name_idx) -> bucket -> (sum, n, min, max)
-    let mut sub_acc: Vec<AHashMap<i64, (f64, u64, f64, f64)>> =
+    // (name_idx) -> bucket -> its values
+    let mut sub_acc: Vec<AHashMap<i64, Stats>> =
         sub_plans.iter().map(|_| AHashMap::new()).collect();
 
     for (col, bm) in sets {
@@ -935,11 +967,7 @@ fn try_histogram_metric_fast(
             *doc_count.entry(key).or_default() += 1;
             for (i, sub_map) in sub_maps.iter().enumerate() {
                 let Some(sv) = sub_map.get(&r).and_then(scalar_to_f64) else { continue; };
-                let e = sub_acc[i].entry(key).or_insert((0.0, 0, f64::INFINITY, f64::NEG_INFINITY));
-                e.0 += sv;
-                e.1 += 1;
-                if sv < e.2 { e.2 = sv; }
-                if sv > e.3 { e.3 = sv; }
+                sub_acc[i].entry(key).or_default().add(sv, 1);
             }
         }
     }
@@ -951,13 +979,14 @@ fn try_histogram_metric_fast(
         let count = doc_count[&k];
         let mut subs_out: AHashMap<String, AggResult> = AHashMap::new();
         for (i, (name, kind, _)) in sub_plans.iter().enumerate() {
-            let v = sub_acc[i].get(&k).copied();
+            let stats = sub_acc[i].get(&k).copied().unwrap_or_default();
             let result = match kind {
-                MetricKind::Sum => AggResult::Metric(Some(v.map(|(s,_,_,_)| s).unwrap_or(0.0))),
-                MetricKind::Min => AggResult::Metric(v.and_then(|(_,n,mn,_)| if n == 0 { None } else { Some(mn) })),
-                MetricKind::Max => AggResult::Metric(v.and_then(|(_,n,_,mx)| if n == 0 { None } else { Some(mx) })),
-                MetricKind::Avg => AggResult::Metric(v.and_then(|(s,n,_,_)| if n == 0 { None } else { Some(s / n as f64) })),
-                MetricKind::Count => AggResult::Long(v.map(|(_,n,_,_)| n).unwrap_or(0)),
+                MetricKind::Sum => AggResult::Metric(Some(stats.sum)),
+                MetricKind::Min => AggResult::Metric(stats.min()),
+                MetricKind::Max => AggResult::Metric(stats.max()),
+                MetricKind::Avg => AggResult::Metric(stats.avg()),
+                MetricKind::Count => AggResult::Long(stats.count),
+                MetricKind::Stats => AggResult::Stats(stats),
             };
             subs_out.insert(name.clone(), result);
         }
@@ -993,11 +1022,31 @@ mod tests {
     fn percent_keys_and_order_keys_match_es() {
         assert_eq!(percent_key(95.0), "95.0");
         assert_eq!(percent_key(99.9), "99.9");
-        assert_eq!(split_order_key("m0[95.0]"), ("m0", Some("95.0")));
-        assert_eq!(split_order_key("m0"), ("m0", None));
+        assert_eq!(split_order_key("m0[95.0]", |_| false), ("m0", Some("95.0")));
+        assert_eq!(split_order_key("m0", |_| true), ("m0", None));
+        assert_eq!(split_order_key("a.b.sum", |s| s == "a.b"), ("a.b", Some("sum")));
+        assert_eq!(split_order_key("source.bytes", |s| s == "source.bytes"), ("source.bytes", None));
         let res = AggResult::Percentiles(vec![(50.0, Some(3.0)), (95.0, Some(9.0))]);
         assert_eq!(metric_order_value(&res, Some("95.0")), Some(9.0));
         assert_eq!(metric_order_value(&res, None), Some(3.0));
+    }
+
+    #[test]
+    fn stats_answers_and_orders_by_each_value() {
+        let mut s = Stats::default();
+        assert_eq!(AggResult::Stats(s).into_json(), serde_json::json!({ "count": 0, "min": null, "max": null, "avg": null, "sum": 0.0 }));
+        assert_eq!(metric_order_value(&AggResult::Stats(s), Some("min")), Some(f64::NEG_INFINITY));
+        s.add(2.0, 3);
+        s.add(6.0, 1);
+        let res = AggResult::Stats(s);
+        assert_eq!(res.clone().into_json(), serde_json::json!({ "count": 4, "min": 2.0, "max": 6.0, "avg": 3.0, "sum": 12.0 }));
+        for (which, want) in [("count", 4.0), ("min", 2.0), ("max", 6.0), ("avg", 3.0), ("sum", 12.0)] {
+            assert_eq!(metric_order_value(&res, Some(which)), Some(want));
+        }
+        // ES refuses to order by stats without saying which value
+        assert_eq!(metric_order_value(&res, None), None);
+        let specs = compile_aggs(&serde_json::json!({ "s": { "stats": { "field": "network.bytes" } } })).unwrap();
+        assert!(matches!(&specs[0].kind, AggKind::Stats { field } if field == "network.bytes"));
     }
 
     #[test]
