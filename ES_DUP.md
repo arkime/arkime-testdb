@@ -432,7 +432,8 @@ and bogus "Previous number of shards was 0" messages.
 
 The viewer sends `fields:["*"]` for session detail. ES expands it
 against the mapping. Simplest faithful implementation: flatten the
-hydrated doc to leaf paths (arrays are leaves — don't descend), then
+hydrated doc to leaf paths (arrays of values are leaves, arrays of
+objects are descended, so `cert` gives `cert.serial`), then
 glob-match each requested pattern (`*`, `?`) against those paths. Same
 matcher used for `?` in the field names.
 

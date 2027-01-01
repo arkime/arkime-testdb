@@ -423,6 +423,9 @@ fn hydrate_and_respond(
                 let leaves: Vec<String> = if has_wild {
                     let mut v = Vec::new();
                     collect_leaf_paths(&full, String::new(), &mut v);
+                    // Each object in an array gives the same paths
+                    let mut seen = std::collections::HashSet::new();
+                    v.retain(|p| seen.insert(p.clone()));
                     v
                 } else { Vec::new() };
                 for name in &field_names {
@@ -710,9 +713,10 @@ fn format_date_field(v: &J) -> Option<String> {
     dt.format(&time::format_description::well_known::Rfc3339).ok()
 }
 
-/// Collect dotted leaf paths from a JSON doc. Arrays are treated as leaves
-/// (we don't descend into elements) so `fields:["*"]` emits e.g. `source.mac`
-/// with the full array rather than creating indexed paths.
+/// Collect dotted leaf paths from a JSON doc. An array of values is a leaf, so
+/// `fields:["*"]` emits e.g. `source.mac` with the full array. An array of objects
+/// is descended like ES, so `cert` emits `cert.serial` and not `cert`. Paths can
+/// repeat, once for each object in an array.
 fn collect_leaf_paths(v: &J, prefix: String, out: &mut Vec<String>) {
     match v {
         J::Object(m) if !m.is_empty() => {
@@ -720,6 +724,9 @@ fn collect_leaf_paths(v: &J, prefix: String, out: &mut Vec<String>) {
                 let next = if prefix.is_empty() { k.clone() } else { format!("{}.{}", prefix, k) };
                 match child {
                     J::Object(cm) if !cm.is_empty() => collect_leaf_paths(child, next, out),
+                    J::Array(a) if a.iter().any(|e| e.is_object()) => {
+                        for e in a.iter().filter(|e| !e.is_null()) { collect_leaf_paths(e, next.clone(), out); }
+                    }
                     _ => out.push(next),
                 }
             }
@@ -743,8 +750,12 @@ fn extract_dotted(doc: &J, path: &str) -> Option<J> {
     let parts: Vec<&str> = path.split('.').collect();
     fn walk(v: &J, parts: &[&str]) -> Vec<J> {
         if parts.is_empty() {
-            if v.is_null() { return Vec::new(); }
-            return vec![v.clone()];
+            return match v {
+                J::Null => Vec::new(),
+                // An array inside an array of objects is flattened too
+                J::Array(a) if !a.is_empty() => a.iter().flat_map(|e| walk(e, parts)).collect(),
+                _ => vec![v.clone()],
+            };
         }
         match v {
             J::Object(m) => {
@@ -912,6 +923,23 @@ mod tests {
     fn newest(cols: &[Arc<Collection>]) -> String {
         let req: SearchRequest = serde_json::from_value(serde_json::json!({ "sort": [{ "ts": { "order": "desc" } }] })).unwrap();
         execute(cols, &req).unwrap().hits.hits[0]._id.clone()
+    }
+
+    #[test]
+    fn fields_wildcard_flattens_arrays_of_objects() {
+        let doc = serde_json::json!({
+            "node": "n", "pos": [3, 1], "toString": { "call": "x" },
+            "cert": [{ "serial": "01", "alt": ["b", "a"], "push": { "call": "x" } }, { "serial": "02", "alt": ["c"] }]
+        });
+        let mut paths = Vec::new();
+        collect_leaf_paths(&doc, String::new(), &mut paths);
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths, ["cert.alt", "cert.push.call", "cert.serial", "node", "pos", "toString.call"]);
+        assert_eq!(extract_dotted(&doc, "cert.serial"), Some(serde_json::json!(["01", "02"])));
+        assert_eq!(extract_dotted(&doc, "cert.alt"), Some(serde_json::json!(["b", "a", "c"])));
+        assert_eq!(extract_dotted(&doc, "cert.push.call"), Some(serde_json::json!("x")));
+        assert_eq!(extract_dotted(&doc, "pos"), Some(serde_json::json!([3, 1])));
     }
 
     #[test]
